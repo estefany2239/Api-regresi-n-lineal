@@ -1,6 +1,8 @@
+
 import math
 
 import pandas as pd
+from asgiref.wsgi import WsgiToAsgi
 from flasgger import Swagger, swag_from
 from flask import Flask, jsonify, request
 from sklearn.linear_model import LinearRegression
@@ -9,10 +11,22 @@ from werkzeug.exceptions import HTTPException
 import database as db
 import swagger_docs as docs
 
+
+# ---------- Configuración de Flask ----------
+
 app = Flask(__name__)
 app.json.sort_keys = False
-Swagger(app, config=docs.SWAGGER_CONFIG, template=docs.SWAGGER_TEMPLATE)
+
+Swagger(
+    app,
+    config=docs.SWAGGER_CONFIG,
+    template=docs.SWAGGER_TEMPLATE
+)
+
 db.init_db()
+
+# Adaptar Flask para que pueda ejecutarse con Uvicorn
+asgi_app = WsgiToAsgi(app)
 
 
 # ---------- Utilidades ----------
@@ -34,12 +48,26 @@ def validar_campos(datos, campos):
     """Devuelve un mensaje de error o None si todos los campos son válidos."""
     if not isinstance(datos, dict):
         return "El cuerpo de la solicitud debe ser un objeto JSON."
-    faltantes = [c for c in campos if c not in datos or datos[c] is None]
+
+    faltantes = [
+        c for c in campos
+        if c not in datos or datos[c] is None
+    ]
+
     if faltantes:
         return f"Faltan campos obligatorios: {', '.join(faltantes)}."
-    no_numericos = [c for c in campos if not es_numero(datos[c])]
+
+    no_numericos = [
+        c for c in campos
+        if not es_numero(datos[c])
+    ]
+
     if no_numericos:
-        return f"Los siguientes campos deben ser numéricos: {', '.join(no_numericos)}."
+        return (
+            f"Los siguientes campos deben ser numéricos: "
+            f"{', '.join(no_numericos)}."
+        )
+
     return None
 
 
@@ -55,8 +83,10 @@ def listar_datos():
 @swag_from(docs.OBTENER_DATO)
 def obtener_dato(registro_id):
     registro = db.obtener_por_id(registro_id)
+
     if registro is None:
         return error(f"No existe el registro con id {registro_id}.", 404)
+
     return jsonify(registro), 200
 
 
@@ -65,9 +95,12 @@ def obtener_dato(registro_id):
 def crear_dato():
     datos = request.get_json(silent=True)
     mensaje = validar_campos(datos, ["horas", "temperatura"])
+
     if mensaje:
         return error(mensaje, 400)
+
     registro = db.crear(datos["horas"], datos["temperatura"])
+
     return jsonify(registro), 201
 
 
@@ -76,11 +109,19 @@ def crear_dato():
 def actualizar_dato(registro_id):
     datos = request.get_json(silent=True)
     mensaje = validar_campos(datos, ["horas", "temperatura"])
+
     if mensaje:
         return error(mensaje, 400)
-    registro = db.actualizar(registro_id, datos["horas"], datos["temperatura"])
+
+    registro = db.actualizar(
+        registro_id,
+        datos["horas"],
+        datos["temperatura"]
+    )
+
     if registro is None:
         return error(f"No existe el registro con id {registro_id}.", 404)
+
     return jsonify(registro), 200
 
 
@@ -89,7 +130,10 @@ def actualizar_dato(registro_id):
 def eliminar_dato(registro_id):
     if not db.eliminar(registro_id):
         return error(f"No existe el registro con id {registro_id}.", 404)
-    return jsonify({"mensaje": f"Registro {registro_id} eliminado correctamente."}), 200
+
+    return jsonify({
+        "mensaje": f"Registro {registro_id} eliminado correctamente."
+    }), 200
 
 
 # ---------- Predicción ----------
@@ -99,16 +143,26 @@ def eliminar_dato(registro_id):
 def predecir():
     datos = request.get_json(silent=True)
     mensaje = validar_campos(datos, ["horas_prediccion"])
+
     if mensaje:
         return error(mensaje, 400)
 
     registros = db.obtener_todos()
+
     if len(registros) < 2:
-        return error("Se necesitan al menos 2 registros para entrenar el modelo.", 422)
+        return error(
+            "Se necesitan al menos 2 registros para entrenar el modelo.",
+            422
+        )
 
     df = pd.DataFrame(registros)
+
     if df["horas"].nunique() < 2:
-        return error("Se necesitan al menos 2 valores distintos de horas para entrenar el modelo.", 422)
+        return error(
+            "Se necesitan al menos 2 valores distintos de horas "
+            "para entrenar el modelo.",
+            422
+        )
 
     X = df[["horas"]]
     y = df["temperatura"]
@@ -119,8 +173,14 @@ def predecir():
     m = float(modelo.coef_[0])
     b = float(modelo.intercept_)
     r2 = float(modelo.score(X, y))
+
     horas = datos["horas_prediccion"]
-    prediccion = float(modelo.predict(pd.DataFrame({"horas": [horas]}))[0])
+
+    prediccion = float(
+        modelo.predict(
+            pd.DataFrame({"horas": [horas]})
+        )[0]
+    )
 
     return jsonify({
         "registros_utilizados": len(registros),
@@ -145,6 +205,8 @@ def manejar_excepcion(e):
     app.logger.exception(e)
     return error("Error interno del servidor.", 500)
 
+
+# ---------- Ejecución tradicional de Flask ----------
 
 if __name__ == "__main__":
     app.run(debug=True)
