@@ -1,5 +1,9 @@
 
+import os
 import math
+import json
+import pickle
+import hashlib
 
 import pandas as pd
 from asgiref.wsgi import WsgiToAsgi
@@ -25,8 +29,16 @@ Swagger(
 
 db.init_db()
 
-# Adaptar Flask para que pueda ejecutarse con Uvicorn
+# Adaptar Flask para ejecutarse con Uvicorn
 asgi_app = WsgiToAsgi(app)
+
+
+# ---------- Configuración de Pickle ----------
+
+RUTA_MODELO = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "modelo_regresion.pkl"
+)
 
 
 # ---------- Utilidades ----------
@@ -36,7 +48,6 @@ def error(mensaje, codigo):
 
 
 def es_numero(valor):
-    # bool es subclase de int en Python; se excluye explícitamente
     return (
         isinstance(valor, (int, float))
         and not isinstance(valor, bool)
@@ -45,30 +56,93 @@ def es_numero(valor):
 
 
 def validar_campos(datos, campos):
-    """Devuelve un mensaje de error o None si todos los campos son válidos."""
+    """Valida los campos obligatorios y sus tipos."""
+
     if not isinstance(datos, dict):
         return "El cuerpo de la solicitud debe ser un objeto JSON."
 
     faltantes = [
-        c for c in campos
-        if c not in datos or datos[c] is None
+        campo for campo in campos
+        if campo not in datos or datos[campo] is None
     ]
 
     if faltantes:
         return f"Faltan campos obligatorios: {', '.join(faltantes)}."
 
     no_numericos = [
-        c for c in campos
-        if not es_numero(datos[c])
+        campo for campo in campos
+        if not es_numero(datos[campo])
     ]
 
     if no_numericos:
         return (
-            f"Los siguientes campos deben ser numéricos: "
+            "Los siguientes campos deben ser numéricos: "
             f"{', '.join(no_numericos)}."
         )
 
     return None
+
+
+# ---------- Entrenamiento y almacenamiento del modelo ----------
+
+def obtener_modelo(registros):
+    """
+    Carga el modelo guardado si los datos no han cambiado.
+    Si los datos cambiaron, entrena y guarda un nuevo modelo.
+    """
+
+    firma_datos = hashlib.sha256(
+        json.dumps(
+            registros,
+            sort_keys=True
+        ).encode("utf-8")
+    ).hexdigest()
+
+    # Intentar cargar el modelo existente
+    if os.path.exists(RUTA_MODELO):
+        try:
+            with open(RUTA_MODELO, "rb") as archivo:
+                guardado = pickle.load(archivo)
+
+            if guardado["firma"] == firma_datos:
+                return guardado["modelo"], False
+
+        except (
+            OSError,
+            pickle.PickleError,
+            EOFError,
+            KeyError,
+            TypeError,
+            ValueError
+        ):
+            app.logger.warning(
+                "No se pudo cargar el modelo guardado. "
+                "Se entrenará uno nuevo."
+            )
+
+    # Entrenar un nuevo modelo
+    df = pd.DataFrame(registros)
+
+    X = df[["horas"]]
+    y = df["temperatura"]
+
+    modelo = LinearRegression()
+    modelo.fit(X, y)
+
+    # Guardar el modelo y la firma de los datos
+    guardado = {
+        "modelo": modelo,
+        "firma": firma_datos
+    }
+
+    ruta_temporal = RUTA_MODELO + ".tmp"
+
+    with open(ruta_temporal, "wb") as archivo:
+        pickle.dump(guardado, archivo)
+
+    os.replace(ruta_temporal, RUTA_MODELO)
+
+    return modelo, True
 
 
 # ---------- CRUD ----------
@@ -85,7 +159,10 @@ def obtener_dato(registro_id):
     registro = db.obtener_por_id(registro_id)
 
     if registro is None:
-        return error(f"No existe el registro con id {registro_id}.", 404)
+        return error(
+            f"No existe el registro con id {registro_id}.",
+            404
+        )
 
     return jsonify(registro), 200
 
@@ -94,12 +171,19 @@ def obtener_dato(registro_id):
 @swag_from(docs.CREAR_DATO)
 def crear_dato():
     datos = request.get_json(silent=True)
-    mensaje = validar_campos(datos, ["horas", "temperatura"])
+
+    mensaje = validar_campos(
+        datos,
+        ["horas", "temperatura"]
+    )
 
     if mensaje:
         return error(mensaje, 400)
 
-    registro = db.crear(datos["horas"], datos["temperatura"])
+    registro = db.crear(
+        datos["horas"],
+        datos["temperatura"]
+    )
 
     return jsonify(registro), 201
 
@@ -108,7 +192,11 @@ def crear_dato():
 @swag_from(docs.ACTUALIZAR_DATO)
 def actualizar_dato(registro_id):
     datos = request.get_json(silent=True)
-    mensaje = validar_campos(datos, ["horas", "temperatura"])
+
+    mensaje = validar_campos(
+        datos,
+        ["horas", "temperatura"]
+    )
 
     if mensaje:
         return error(mensaje, 400)
@@ -120,7 +208,10 @@ def actualizar_dato(registro_id):
     )
 
     if registro is None:
-        return error(f"No existe el registro con id {registro_id}.", 404)
+        return error(
+            f"No existe el registro con id {registro_id}.",
+            404
+        )
 
     return jsonify(registro), 200
 
@@ -129,10 +220,35 @@ def actualizar_dato(registro_id):
 @swag_from(docs.ELIMINAR_DATO)
 def eliminar_dato(registro_id):
     if not db.eliminar(registro_id):
-        return error(f"No existe el registro con id {registro_id}.", 404)
+        return error(
+            f"No existe el registro con id {registro_id}.",
+            404
+        )
 
     return jsonify({
         "mensaje": f"Registro {registro_id} eliminado correctamente."
+    }), 200
+
+
+# ---------- Estado del modelo ----------
+
+@app.get("/modelo")
+def consultar_modelo():
+    """
+    Consulta si existe un modelo Pickle guardado.
+    """
+
+    if not os.path.exists(RUTA_MODELO):
+        return jsonify({
+            "modelo_guardado": False,
+            "archivo": "modelo_regresion.pkl",
+            "mensaje": "Todavía no se ha entrenado ningún modelo."
+        }), 200
+
+    return jsonify({
+        "modelo_guardado": True,
+        "archivo": "modelo_regresion.pkl",
+        "mensaje": "Existe un modelo entrenado y guardado."
     }), 200
 
 
@@ -142,7 +258,11 @@ def eliminar_dato(registro_id):
 @swag_from(docs.PREDECIR)
 def predecir():
     datos = request.get_json(silent=True)
-    mensaje = validar_campos(datos, ["horas_prediccion"])
+
+    mensaje = validar_campos(
+        datos,
+        ["horas_prediccion"]
+    )
 
     if mensaje:
         return error(mensaje, 400)
@@ -151,7 +271,8 @@ def predecir():
 
     if len(registros) < 2:
         return error(
-            "Se necesitan al menos 2 registros para entrenar el modelo.",
+            "Se necesitan al menos 2 registros "
+            "para entrenar el modelo.",
             422
         )
 
@@ -159,23 +280,25 @@ def predecir():
 
     if df["horas"].nunique() < 2:
         return error(
-            "Se necesitan al menos 2 valores distintos de horas "
-            "para entrenar el modelo.",
+            "Se necesitan al menos 2 valores distintos "
+            "de horas para entrenar el modelo.",
             422
         )
 
-    X = df[["horas"]]
-    y = df["temperatura"]
+    # Obtener el modelo guardado o entrenar uno nuevo
+    modelo, modelo_entrenado = obtener_modelo(registros)
 
-    modelo = LinearRegression()
-    modelo.fit(X, y)
-
+    # Obtener los parámetros del modelo
     m = float(modelo.coef_[0])
     b = float(modelo.intercept_)
-    r2 = float(modelo.score(X, y))
+    r2 = float(modelo.score(
+        df[["horas"]],
+        df["temperatura"]
+    ))
 
     horas = datos["horas_prediccion"]
 
+    # Realizar la predicción
     prediccion = float(
         modelo.predict(
             pd.DataFrame({"horas": [horas]})
@@ -190,6 +313,8 @@ def predecir():
         "r2": round(r2, 4),
         "horas_prediccion": horas,
         "temperatura_estimada": round(prediccion, 2),
+        "modelo_entrenado": modelo_entrenado,
+        "archivo_modelo": "modelo_regresion.pkl"
     }), 200
 
 
